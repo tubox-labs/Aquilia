@@ -363,15 +363,20 @@ class RedisStore:
     async def save(self, session: Session) -> None:
         try:
             data = json.dumps(session.to_dict())
-            ttl = int((session.expires_at - datetime.now(timezone.utc)).total_seconds())
+            if session.expires_at is not None:
+                ttl = max(1, int((session.expires_at - datetime.now(timezone.utc)).total_seconds()))
+            else:
+                # Session-cookie (browser-session) entries have expires_at=None;
+                # fall back to a 24h Redis key expiry instead of crashing.
+                ttl = 86400
             key = self._session_key(session.id)
 
             async with self.redis.pipeline(transaction=True) as pipe:
-                pipe.set(key, data, ex=max(1, ttl))
+                pipe.set(key, data, ex=ttl)
                 principal = getattr(session, "principal", None)
                 if principal is not None:
                     pipe.sadd(self._principal_key(principal.id), str(session.id))
-                    pipe.expire(self._principal_key(principal.id), max(1, ttl) + 3600)
+                    pipe.expire(self._principal_key(principal.id), ttl + 3600)
                 await pipe.execute()
             session.mark_clean()
         except SessionStoreUnavailableFault:

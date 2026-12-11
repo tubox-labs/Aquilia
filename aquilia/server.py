@@ -2317,7 +2317,11 @@ class AquiliaServer:
 
         # ── Format 1: Integration.sessions() -- direct policy object (singular) ──
         if "policy" in session_config and not isinstance(session_config["policy"], dict):
+            from aquilia.sessions.policy import SessionPolicyBuilder
+
             policy = session_config["policy"]
+            if isinstance(policy, SessionPolicyBuilder):
+                policy = policy.build()
             store = session_config.get("store")
             transport_config = session_config.get("transport")
 
@@ -2363,7 +2367,11 @@ class AquiliaServer:
             # In production multi-policy setups, a PolicyRouter would select
             # the appropriate policy per-request; for now we use the first one
             # (typically the "web" policy) as default.
+            from aquilia.sessions.policy import SessionPolicyBuilder
+
             policy = policies_list[0]
+            if isinstance(policy, SessionPolicyBuilder):
+                policy = policy.build()
 
             # Resolve store from PersistencePolicy.store_name
             # The store_name is a label string (e.g., "memory", "default", "redis"),
@@ -3288,6 +3296,7 @@ class AquiliaServer:
                 ("GET", f"{url_prefix}/login", "login_page", ctrl.login_page),
                 ("POST", f"{url_prefix}/login", "login_submit", ctrl.login_submit),
                 ("GET", f"{url_prefix}/logout", "logout", ctrl.logout),
+                ("POST", f"{url_prefix}/logout", "logout_post", ctrl.logout),
             ]
 
             # Conditionally register module routes

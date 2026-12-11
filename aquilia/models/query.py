@@ -159,7 +159,10 @@ class QNode:
         clone.connector = self.connector
         return clone
 
-    def _build_sql(self) -> tuple[str, list[Any]]:
+    def _build_sql(
+        self,
+        resolve_item: Any | None = None,
+    ) -> tuple[str, list[Any]]:
         """Build SQL WHERE clause fragment from this node.
 
         Recursively renders this node's own ``filters`` (AND-ed together via
@@ -174,13 +177,15 @@ class QNode:
 
         # Own filters
         for key, value in self.filters.items():
-            clause, clause_params = _build_filter_clause(key, value)
-            parts.append(clause)
-            params.extend(clause_params)
+            items = resolve_item(key, value) if resolve_item is not None else [(key, value)]
+            for eff_key, eff_value in items:
+                clause, clause_params = _build_filter_clause(eff_key, eff_value)
+                parts.append(clause)
+                params.extend(clause_params)
 
         # Child nodes
         for child in self.children:
-            child_sql, child_params = child._build_sql()
+            child_sql, child_params = child._build_sql(resolve_item=resolve_item)
             if child_sql:
                 parts.append(f"({child_sql})")
                 params.extend(child_params)
@@ -539,6 +544,11 @@ class Q(Generic[TModel]):
             # Cross-relation path (``author__name``) -- rendered as-is,
             # preserving the pre-existing pass-through for these.
             return name, None
+        if name == "pk" and getattr(model_cls, "_pk_composite", None) is None:
+            pk_attr = getattr(model_cls, "_pk_attr", "id")
+            pk_field = fields.get(pk_attr)
+            if pk_field is not None:
+                return pk_attr, pk_field
         raise QueryFault(
             model=getattr(model_cls, "__name__", "<query>"),
             operation=context,
@@ -579,6 +589,49 @@ class Q(Generic[TModel]):
             new._params.extend(args)
         return new
 
+    def _expand_filter_item(self, key: str, value: Any) -> list[tuple[str, Any]]:
+        """Resolve ``pk`` / ``pk__<op>`` aliases to the model's primary key column(s)
+        and coerce comparison values through ``field.to_db()``."""
+        model_fields = getattr(self._model_cls, "_fields", None)
+        has_literal_pk = isinstance(model_fields, dict) and "pk" in model_fields
+
+        if not has_literal_pk and key == "pk":
+            pk_composite = getattr(self._model_cls, "_pk_composite", None)
+            if pk_composite is not None:
+                if not isinstance(value, (tuple, list)) or len(value) != len(pk_composite):
+                    raise QueryFault(
+                        model=getattr(self._model_cls, "__name__", "<query>"),
+                        operation="filter",
+                        reason=(
+                            f"Composite primary key expects a sequence of {len(pk_composite)} values, got {value!r}"
+                        ),
+                    )
+                expanded: list[tuple[str, Any]] = []
+                for attr, part in zip(pk_composite, value, strict=True):
+                    field = model_fields.get(attr) if isinstance(model_fields, dict) else None
+                    col = field.column_name if field is not None else attr
+                    expanded.append((col, self._coerce_filter_value(col, part)))
+                return expanded
+            pk_name = getattr(self._model_cls, "_pk_name", "id")
+            return [(pk_name, self._coerce_filter_value(pk_name, value))]
+
+        if not has_literal_pk and key.startswith("pk__"):
+            pk_composite = getattr(self._model_cls, "_pk_composite", None)
+            if pk_composite is not None:
+                raise QueryFault(
+                    model=getattr(self._model_cls, "__name__", "<query>"),
+                    operation="filter",
+                    reason=(
+                        f"Lookup {key!r} is not supported on composite primary keys; "
+                        "filter individual key fields instead."
+                    ),
+                )
+            pk_name = getattr(self._model_cls, "_pk_name", "id")
+            resolved_key = f"{pk_name}__{key[4:]}"
+            return [(resolved_key, self._coerce_filter_value(resolved_key, value))]
+
+        return [(key, self._coerce_filter_value(key, value))]
+
     def filter(self, *q_nodes: Any, **kwargs: Any) -> Q[TModel]:
         """
         Field lookup filter.
@@ -604,17 +657,17 @@ class Q(Generic[TModel]):
         # Handle QNode objects (positional args)
         for qn in q_nodes:
             if isinstance(qn, QNode):
-                sql, params = qn._build_sql()
+                sql, params = qn._build_sql(resolve_item=new._expand_filter_item)
                 if sql:
                     new._wheres.append(f"({sql})")
                     new._params.extend(params)
 
         # Handle keyword filters
         for key, value in kwargs.items():
-            value = self._coerce_filter_value(key, value)
-            clause, params = _build_filter_clause(key, value)
-            new._wheres.append(clause)
-            new._params.extend(params)
+            for eff_key, eff_value in new._expand_filter_item(key, value):
+                clause, params = _build_filter_clause(eff_key, eff_value)
+                new._wheres.append(clause)
+                new._params.extend(params)
 
         return new
 
@@ -678,16 +731,27 @@ class Q(Generic[TModel]):
         # Handle QNode objects (positional args)
         for qn in q_nodes:
             if isinstance(qn, QNode):
-                sql, params = qn._build_sql()
+                sql, params = qn._build_sql(resolve_item=new._expand_filter_item)
                 if sql:
                     new._wheres.append(f"NOT ({sql})")
                     new._params.extend(params)
         # Handle keyword filters
         for key, value in kwargs.items():
-            value = self._coerce_filter_value(key, value)
-            clause, params = _build_filter_clause(key, value)
-            new._wheres.append(f"NOT ({clause})")
-            new._params.extend(params)
+            items = new._expand_filter_item(key, value)
+            if len(items) == 1:
+                eff_key, eff_value = items[0]
+                clause, params = _build_filter_clause(eff_key, eff_value)
+                new._wheres.append(f"NOT ({clause})")
+                new._params.extend(params)
+            else:
+                sub_clauses: list[str] = []
+                sub_params: list[Any] = []
+                for eff_key, eff_value in items:
+                    clause, params = _build_filter_clause(eff_key, eff_value)
+                    sub_clauses.append(f"({clause})")
+                    sub_params.extend(params)
+                new._wheres.append(f"NOT ({' AND '.join(sub_clauses)})")
+                new._params.extend(sub_params)
         return new
 
     def order(self, *fields: Any) -> Q[TModel]:

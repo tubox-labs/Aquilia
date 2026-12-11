@@ -31,10 +31,13 @@ class SessionIntegration:
     transport: Any | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        from aquilia.sessions.policy import SessionPolicyBuilder
 
         policy = self.policy
         if policy is None:
-            policy = SessionPolicy.for_web_users().with_smart_defaults()
+            policy = SessionPolicy.for_web_users().with_smart_defaults().build()
+        elif isinstance(policy, SessionPolicyBuilder):
+            policy = policy.build()
 
         store = self.store
         if store is None:
@@ -43,7 +46,7 @@ class SessionIntegration:
         transport = self.transport
         if transport is None:
             if hasattr(policy, "transport") and policy.transport:
-                transport = CookieTransport.from_policy(policy.transport)
+                transport = CookieTransport(policy.transport)
             else:
                 transport = CookieTransport.with_aquilia_defaults()
 

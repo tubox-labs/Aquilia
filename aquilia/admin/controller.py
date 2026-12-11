@@ -177,13 +177,23 @@ async def _resolve_admin_identity(ctx: RequestCtx) -> Identity | None:
     try:
         from aquilia.admin.models import AdminUser
 
-        user = await AdminUser.objects.filter(pk=identity_id).first()
-        if user is not None:
-            if not getattr(user, "is_active", True):
-                return None
-            return user.to_identity()
+        pk_attr = getattr(AdminUser, "_pk_attr", "id")
+        pk_field = getattr(AdminUser, "_fields", {}).get(pk_attr)
+        lookup_pk: Any = identity_id
+        if getattr(pk_field, "_python_type", None) is int and isinstance(identity_id, str):
+            try:
+                lookup_pk = int(identity_id)
+            except ValueError:
+                lookup_pk = None
+
+        if lookup_pk is not None:
+            user = await AdminUser.objects.filter(pk=lookup_pk).first()
+            if user is not None:
+                if not getattr(user, "is_active", True):
+                    return None
+                return user.to_identity()
     except Exception:
-        pass  # No ORM / table / pk column — fall through to the next source
+        pass  # No ORM / table / DB connection — fall through to the next source
 
     # 2. Framework auth identity store (when wired)
     container = getattr(ctx, "container", None)
@@ -1069,9 +1079,8 @@ class AdminController(Controller):
 
         return _redirect("/admin/")
 
-    @POST("/logout")
-    async def logout(self, request, ctx: RequestCtx) -> Response:
-        """Logout and clear admin session (POST to prevent CSRF via GET)."""
+    async def _perform_logout(self, request, ctx: RequestCtx) -> Response:
+        """Audit, clear admin session state, rotate session ID, and redirect to login."""
         identity = await _get_identity_resolved(ctx)
 
         if identity:
@@ -1085,35 +1094,30 @@ class AdminController(Controller):
                 user_agent=meta.get("user_agent"),
             )
 
-        # Clear admin session data
+        # Clear all admin session data (including identity_id so login_page
+        # does not immediately re-authenticate and bounce back to /admin/).
         if ctx.session and hasattr(ctx.session, "data"):
+            ctx.session.data.pop("identity_id", None)
             ctx.session.data.pop("_admin_identity", None)
             ctx.session.data.pop("_admin_csrf_token", None)
+            ctx.session.data.pop("_admin_remember_me", None)
+        if ctx.session is not None and hasattr(ctx.session, "regenerate"):
+            try:
+                ctx.session.regenerate()
+            except Exception:
+                logger.debug("admin: session rotation on logout failed", exc_info=True)
 
         return _redirect("/admin/login")
+
+    @POST("/logout")
+    async def logout(self, request, ctx: RequestCtx) -> Response:
+        """Logout and clear admin session (POST to prevent CSRF via GET)."""
+        return await self._perform_logout(request, ctx)
 
     @GET("/logout")
     async def logout_get(self, request, ctx: RequestCtx) -> Response:
         """GET /logout kept for backward compat — performs same action."""
-        identity = await _get_identity_resolved(ctx)
-
-        if identity:
-            meta = _extract_request_meta(request)
-            self.site.audit_log.log(
-                user_id=identity.id,
-                username=_get_identity_name(identity),
-                role=str(get_admin_role(identity) or "unknown"),
-                action=AdminAction.LOGOUT,
-                ip_address=meta.get("ip_address"),
-                user_agent=meta.get("user_agent"),
-            )
-
-        # Clear all admin session data including CSRF token
-        if ctx.session and hasattr(ctx.session, "data"):
-            ctx.session.data.pop("_admin_identity", None)
-            ctx.session.data.pop("_admin_csrf_token", None)
-
-        return _redirect("/admin/login")
+        return await self._perform_logout(request, ctx)
 
     # Reserved names -- system pages that must not be treated as model names
     _SYSTEM_PAGES = frozenset(
